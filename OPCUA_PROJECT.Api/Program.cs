@@ -1,7 +1,8 @@
-using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens;
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using OPCUA_PROJECT.Api.Repositories;
 using OPCUA_PROJECT.Api.Services;
-
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -12,36 +13,54 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-//partie ajouter -- ici pour MachineGroupe , PlcConfig , MonitoredVariables , Measurements , Machine
+// partie ajouter -- ici pour MachineGroupe , PlcConfig , MonitoredVariables , Measurements , Machine
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 
+const string JwtSecret = "Cp1zW-HMbiEKTdWEtlPlEpYaW7hzTC-_tf0WZmHFHhyitcAMIGKadGPk6P3R3xVa";
+const string JwtIssuer = "OPCUA_PROJECT.Api";
+
 builder.Services.AddSingleton<IMachineGroupRepository>(new MachineGroupRepository(connectionString!));
-
 builder.Services.AddSingleton<IPlcConfigRepository>(new PlcConfigRepository(connectionString!));
-
 builder.Services.AddSingleton<IMonitoredVariableRepository>(new MonitoredVariableRepository(connectionString!));
-
 builder.Services.AddSingleton<IMeasurementRepository>(new MeasurementRepository(connectionString!));
 
-builder.Services.AddScoped<IMachineGroupService,MachineGroupService>();
-
-builder.Services.AddScoped<IMonitoredVariableService,MonitoredVariableService>();
-
-builder.Services.AddScoped<IMeasurementService,MeasurementService>();
-
-builder.Services.AddScoped<IPlcConfigService,PlcConfigService>();
+builder.Services.AddScoped<IMachineGroupService, MachineGroupService>();
+builder.Services.AddScoped<IMonitoredVariableService, MonitoredVariableService>();
+builder.Services.AddScoped<IMeasurementService, MeasurementService>();
+builder.Services.AddScoped<IPlcConfigService, PlcConfigService>();
 
 builder.Services.AddSingleton<IMachineStatusRepository>(new MachineStatusRepository(connectionString!));
-builder.Services.AddScoped<IMachineStatusService,MachineStatusService>();
+builder.Services.AddScoped<IMachineStatusService, MachineStatusService>();
 
-// --- jusqu'a ici 
-//---> ajouter 
-// Nouveau CORS : necessaire dees que le frontend appellera cette API depuis le navigateur
-// aurotorise sera le (localhist : 30000) 
-// port par defaut , pour REACT - creat-react-app / Vite - restreindre en Porduction plus tard 
+builder.Services.AddSingleton<IFaultEventRepository>(new FaultEventRepository(connectionString!));
 
+// User repository should be registered before services that depend on it (clarity; order not strictly required)
+builder.Services.AddSingleton<IUserRepository>(new UserRepository(connectionString!));
 
-//modifier le " " et le port 
+// Fault event service depends on IFaultEventRepository and IUserRepository
+builder.Services.AddScoped<IFaultEventService, FaultEventService>();
+
+builder.Services.AddScoped<IAuthService>(sp => new AuthService(sp.GetRequiredService<IUserRepository>(), JwtSecret, JwtIssuer));
+builder.Services.AddScoped<IUserService, UserService>();
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = JwtIssuer,
+            ValidateAudience = true,
+            ValidAudience = JwtIssuer,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(JwtSecret)),
+        };
+    });
+
+builder.Services.AddAuthorization();
+
+// CORS für Frontend
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("ReactPolicy", policy =>
@@ -50,10 +69,7 @@ builder.Services.AddCors(options =>
               .AllowAnyHeader()
               .AllowAnyMethod();
     });
-
 });
-//---jusqu'a ici 
-
 
 var app = builder.Build();
 
@@ -66,7 +82,8 @@ if (app.Environment.IsDevelopment())
 
 app.UseHttpsRedirection();
 
-app.UseCors("ReactPolicy"); // on ajouter le react policy ajouter --  "" 
+app.UseCors("ReactPolicy"); // nur definierte Policy verwenden
+app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
