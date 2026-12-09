@@ -1,12 +1,15 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using OPCUA_PROJECT.Api.DTOs;
+using OPCUA_PROJECT.Api.Models;
 using OPCUA_PROJECT.Api.Services;
 
 namespace OPCUA_PROJECT.Api.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Authorize]
     public class PlcConfigsController : ControllerBase
     {
         private readonly IPlcConfigService _service;
@@ -44,11 +47,12 @@ namespace OPCUA_PROJECT.Api.Controllers
             if (plc == null)
                 return NotFound();
 
-            var variables = await _variableService.GetByPlcNameAsync(plc.Name);
+            var variables = await _variableService.GetByPlcIdAsync(plc.Id);
             return Ok(variables);
         }
 
         [HttpPost]
+        [Authorize(Roles = Roles.Admin)]
         public async Task<IActionResult> Create([FromBody] PlcConfigCreateDto dto)
         {
             // Création : EndpointUrl obligatoire (impossible de connecter un PLC sans URL)
@@ -60,6 +64,7 @@ namespace OPCUA_PROJECT.Api.Controllers
         }
 
         [HttpPut("{id}")]
+        [Authorize(Roles = Roles.Admin)]
         public async Task<IActionResult> Update(int id, [FromBody] PlcConfigUpdateDto dto)
         {
             // Édition : EndpointUrl optionnel — vide = on garde l'ancienne valeur
@@ -75,6 +80,7 @@ namespace OPCUA_PROJECT.Api.Controllers
         }
 
         [HttpDelete("{id}")]
+        [Authorize(Roles = Roles.Admin)]
         public async Task<IActionResult> Delete(int id)
         {
             try
