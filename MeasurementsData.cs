@@ -10,6 +10,8 @@ namespace OPCUA_PROJECT
          - ENgros l'object qui voyage entre OPCUClient et PostgreSQL
          
          */
+        public int PlcId { get; set; } // Identifiant stable du PLC (C5) : sert de clé du cache, au lieu du noM .
+                               // c'est prit depuis la DB (monitored_variables.plc_id) pour éviter de faire un lookup DB à chaque mesure.
         //indentité
         public string PlcName { get; set; } = " ";
         
