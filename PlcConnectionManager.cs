@@ -1,170 +1,165 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.IO;
+using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
+
 
 namespace OPCUA_PROJECT
 {
-    public  class PlcConnectionManager
+    /// <summary>
+    /// File d'attente d'écriture pour UN PLC (correctif C6).
+    ///
+    /// Problème d'avant : chaque notification OPC-UA lançait son propre
+    /// SaveAsync en parallèle (fire-and-forget) :
+    ///   - aucun ordre garanti entre deux valeurs successives,
+    ///   - aucune mise en attente si la DB tombait (mesures perdues).
+    ///
+    /// Maintenant : les notifications ne font qu'ajouter la mesure dans un
+    /// Channel (instantané, ne bloque jamais le thread OPC-UA) et UN SEUL
+    /// consommateur par PLC les écrit dans l'ordre d'arrivée. Si la DB est
+    /// indisponible, la mesure en cours est réessayée (délai croissant,
+    /// max 30 s) et les suivantes attendent en mémoire.
+    ///
+    /// Contrat de la fonction d'écriture (save) :
+    ///   true  = traitée (écrite, ou abandonnée car irrécupérable) -> suivante
+    ///   false = panne temporaire de la DB -> on réessaie la même mesure
+    /// </summary>
+    public sealed class PlcWriteQueue : IAsyncDisposable
     {
-        /// <summary>
-        /// Rechargement config "léger" (dernière pièce de la Phase 2) : recharge
-        /// la config toutes les X secondes et démarre/arrête les connexions PLC
-        /// individuellement en conséquence — sans redémarrer tout le programme.
-        ///
-        /// Volontairement simple (pas de ConcurrentDictionary/PlcManager complet,
-        /// réservé à la Phase 6 si le multi-machine en montre le besoin) :
-        /// - PLC nouvellement actif (ou réactivé)         -> démarré
-        /// - PLC désactivé/supprimé                        -> arrêté
-        /// - PLC dont l'endpoint ou les variables ont changé -> redémarré (pas
-        ///   de diff fin, on relance tout le PLC — plus simple, largement
-        ///   suffisant à ce stade du projet)
-        /// - PLC inchangé                                   -> laissé tel quel
-        /// </summary>
-       
-            private readonly PostgresConfigService _configService;
-            private readonly MonitoredVariablesService _variablesService;
-            private readonly Func<MeasurementsData, Task> _onDataReceived;
-            private readonly LogService _logger;
-            private readonly TimeSpan _reloadInterval;
-            private class ActiveConnection
-            {
-                public required PlcDefinition Plc { get; init; }
-                public required IOpcUaClient Client { get; init; }
-                public required Task MonitoringTask { get; init; }
-                public required CancellationTokenSource Cts { get; init; }
-                public required string ConfigSignature { get; init; }
-            }
-            private readonly Dictionary<int, ActiveConnection> _active = new();
-            public PlcConnectionManager( PostgresConfigService configService, MonitoredVariablesService variablesService,Func<MeasurementsData, Task> onDataReceived,
-                LogService logger,
-                TimeSpan? reloadInterval = null)
-            {
-            _configService = configService;
-            _variablesService = variablesService;
-            _onDataReceived = onDataReceived;
+        // Au-delà, les mesures LES PLUS ANCIENNES sont abandonnées (et
+        // comptées dans le log) pour ne jamais saturer la mémoire.
+        // 60 000 mesures ~ 12 Mo par PLC.
+        private const int Capacity = 60_000;
+
+        // Temps laissé à la file pour se vider à l'arrêt d'un PLC.
+        private static readonly TimeSpan FlushTimeout = TimeSpan.FromSeconds(5);
+        private const double MaxRetryDelaySeconds = 30;
+        private readonly string _plcName;
+        private readonly Func<MeasurementsData, Task<bool>> _save;
+        private readonly LogService _logger;
+        private readonly Channel<MeasurementsData> _channel;
+        private readonly CancellationTokenSource _abort = new();
+        private readonly Task _consumer;
+        private long _dropped;
+        public PlcWriteQueue(string plcName,Func<MeasurementsData, Task<bool>> save,LogService logger)
+        {
+        _plcName = plcName;
+            _save = save;
             _logger = logger;
-            _reloadInterval = reloadInterval ?? TimeSpan.FromSeconds(30);
-            }
+
+
+            _channel = Channel.CreateBounded<MeasurementsData>(new BoundedChannelOptions(Capacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+                    SingleReader = true,
+                    SingleWriter = false
+                },
+                OnDropped);
+            _consumer = Task.Run(ConsumeAsync);
+        }
         /// <summary>
-        /// Boucle principale — tourne jusqu'à ce que shutdownToken soit
-        /// annulé (ex: Ctrl+C, voir Program.cs). Premier chargement immédiat,
-        /// puis un cycle toutes les _reloadInterval.
+        /// À passer à OPCUAService comme callback onDataReceived.
+        /// Instantané : ne fait qu'ajouter la mesure dans la file.
         /// </summary>
-        public async Task RunAsync(CancellationToken shutdownToken)
-            {
-                while (!shutdownToken.IsCancellationRequested)
-                {
-                    try
-                    {
-                    await ReloadOnceAsync();
-                    }
-                catch (Exception ex)
-                {
-                        // Une erreur pendant un cycle de rechargement ne doit pas
-                        // tuer le programme — on logue et on réessaiera au
-                        // prochain cycle.
-                        await _logger.ErrorAsync($"[PlcConnectionManager] Erreur pendant le rechargement : {ex.Message}");
-                    }
-                    try
-                    {
-                    await Task.Delay(_reloadInterval, shutdownToken);
-                    }
-                catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                }
-                await StopAllAsync();
-            }
-            private async Task ReloadOnceAsync()
-            {
-                var plcs = await _configService.LoadPlcsAsync();
-                // Rafraîchit le cache NodeId -> variable_id pour tous les PLCs
-                // actifs, y compris ceux déjà en cours (variables ajoutées via
-                // l'Admin depuis le dernier cycle).
-                await _variablesService.BuildCacheAsync(plcs, _logger);
-                var currentIds = plcs.Select(p => p.Id).ToHashSet();
-                // 1. Arrêter les PLCs qui ne sont plus actifs (désactivés/supprimés)
-                foreach (var id in _active.Keys.Except(currentIds).ToList())
-                {
-                    await StopConnectionAsync(id);
-                }
-                // 2. Démarrer les nouveaux, redémarrer ceux dont la config a changé
-                foreach (var plc in plcs)
-                {
-            var signature = BuildSignature(plc);
-                if (_active.TryGetValue(plc.Id, out var existing))
-                {
-                    if (existing.ConfigSignature == signature)
-                        continue; // inchangé — on ne touche pas à une connexion stable
-                    await _logger.InfoAsync("Config modifiée détectée, redémarrage.", plc.Name);
-            await StopConnectionAsync(plc.Id);
-        }
-        await StartConnectionAsync(plc, signature);
-                }
-            }
-        private async Task StartConnectionAsync(PlcDefinition plc, string signature)
+        public Task Enqueue(MeasurementsData data)
         {
-            var cts = new CancellationTokenSource();
-            var client = new OPCUAService(_logger);
-            var task = client.ConnectAndMonitorAsync(plc, _onDataReceived, cts.Token);
-            _active[plc.Id] = new ActiveConnection
-            {
-                Plc = plc,
-                Client = client,
-                MonitoringTask = task,
-                Cts = cts,
-                ConfigSignature = signature
-            };
-            await _logger.InfoAsync("Connexion démarrée.", plc.Name);
+            _channel.Writer.TryWrite(data);
+            return Task.CompletedTask;
         }
-        private async Task StopConnectionAsync(int plcId)
+        private void OnDropped(MeasurementsData droppedItem)
         {
-            if (!_active.TryGetValue(plcId, out var connection))
-                return;
-            connection.Cts.Cancel();
+            var n = Interlocked.Increment(ref _dropped);
+            if (n == 1 || n % 1000 == 0)
+            {
+                _ = _logger.LogAsync(LogService.LogLevel.WARNING, $"File d'écriture pleine : {n} mesure(s) la/les plus ancienne(s) abandonnée(s).", _plcName);
+            }
+        }
+        private async Task ConsumeAsync()
+        {
+            var token = _abort.Token;
+            var reader = _channel.Reader;
             try
             {
-                await connection.Client.DisconnectAsync();
-            await connection.MonitoringTask;
+                // WaitToReadAsync renvoie false quand la file est complétée
+                // ET vide -> le consommateur se termine proprement.
+                while (await reader.WaitToReadAsync(token))
+                {
+                    while (reader.TryRead(out var data))
+                    {
+                        await SaveWithRetryAsync(data, token);
+                    }
+                }
             }
             catch (OperationCanceledException)
             {
-                // Attendu — la tâche s'arrête via le CancellationToken
-            }
-            catch (Exception ex)
-            {
-                await _logger.WarningAsync($"Erreur pendant l'arrêt : {ex.Message}", connection.Plc.Name);
-            }
-            connection.Cts.Dispose();
-            _active.Remove(plcId);
-            await _logger.InfoAsync("Connexion arrêtée.", connection.Plc.Name);
-        }
-        private async Task StopAllAsync()
-        {
-            foreach (var id in _active.Keys.ToList())
-            {
-                await StopConnectionAsync(id);
+                // Abandon forcé (DB toujours indisponible à l'arrêt).
             }
         }
-        // Signature simple pour détecter un changement de config (endpoint,
-        // ou liste de nodes/variables) — recalculée à chaque cycle et
-        // comparée à la précédente pour décider s'il faut redémarrer.
-        private static string BuildSignature(PlcDefinition plc)
+        private async Task SaveWithRetryAsync(MeasurementsData data, CancellationToken token)
         {
-            var parts = new List<string> { plc.EndpointUrl };
-            foreach (var node in plc.Nodes.OrderBy(n => n.Name))
+            var delay = TimeSpan.FromSeconds(1);
+            var warned = false;
+            while (true)
             {
-                foreach (var v in node.Variables.OrderBy(v => v.NodeId))
+                bool done;
+                try
                 {
-                    parts.Add($"{node.Name}:{v.NodeId}:{v.DataType}:{v.Enabled}");
+                    done = await _save(data);
                 }
+                catch (Exception ex)
+                {
+                    // Erreur inattendue : on abandonne CETTE mesure plutôt
+                    // que de bloquer toute la file derrière elle.
+                    await _logger.LogAsync(
+                        LogService.LogLevel.ERROR,
+                        $"Mesure abandonnée (erreur inattendue) : {ex.Message}",
+                        _plcName);
+                    return;
+                }
+                if (done)
+                {
+                    if (warned)
+                    {
+                        await _logger.LogAsync(
+                            LogService.LogLevel.INFO,
+                            "DB de nouveau disponible — reprise des écritures.",
+                            _plcName);
+                    }
+                    return;
+                }
+                if (!warned)
+                {
+                    warned = true;
+                    await _logger.LogAsync(
+                        LogService.LogLevel.WARNING,
+                        "DB indisponible — les mesures sont mises en attente en mémoire.",
+                        _plcName);
+                }
+                await Task.Delay(delay, token);
+                delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, MaxRetryDelaySeconds));
             }
-            return string.Join("|", parts);
+        }
+        /// <summary>
+        /// Arrêt : on ferme l'entrée, on laisse FlushTimeout à la file pour
+        /// se vider, puis on abandonne ce qui reste (DB toujours en panne).
+        /// À appeler APRÈS la fin de la tâche de monitoring du PLC.
+        /// </summary>
+        public async ValueTask DisposeAsync()
+        {
+            _channel.Writer.TryComplete();
+            var finished = await Task.WhenAny(_consumer, Task.Delay(FlushTimeout));
+            if (finished != _consumer)
+            {
+            var left = _channel.Reader.Count;
+            _abort.Cancel();
+            await _logger.LogAsync(
+                LogService.LogLevel.WARNING,
+                $"Arrêt avec DB indisponible : {left} mesure(s) non écrite(s).",
+                _plcName);
+            try { await _consumer; } catch { /* déjà journalisé */ }
+            }
+            _abort.Dispose();
         }
     }
-
 }
-
