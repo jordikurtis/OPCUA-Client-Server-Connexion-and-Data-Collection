@@ -4,31 +4,26 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
-
 using Opc.Ua;
 using Opc.Ua.Client;
 using Opc.Ua.Configuration;
+
 
 namespace OPCUA_PROJECT
 {
     public class OPCUAService : IOpcUaClient, IDisposable //  IDiposable est tout en bas !! 
     {
-
         //logger 
         private readonly LogService _logger;
-
         public OPCUAService(LogService logger)
         {
             _logger = logger;
         }
 
 
-
         /// Implémentation du client OPC UA.
         /// Gère connexion, session, subscription et monitoring pour UN PLC.
         /// Appelée en parallèle pour chaque PLC.
-
-
         private Session? _session;
         private Subscription? _subscription;
         private bool _disposed;
@@ -36,77 +31,43 @@ namespace OPCUA_PROJECT
         private ConfiguredEndpoint? _endpoint;
         private ApplicationConfiguration? _appConfig;
 
+
         //  Watchdog 
         // Stockés pour pouvoir recréer la session + subscription
         // lors d'une reconnexion automatique
         private PlcDefinition? _plc;
         private Func<MeasurementsData, Task>? _onDataReceived;
         private PlcStatus _currentStatus = PlcStatus.Offline;
-
-        // Stocké pour que TriggerReconnectAsync (watchdog) puisse aussi
+        // Stocké pour que la reconnexion (watchdog) puisse aussi
         // observer l'annulation demandée par PlcConnectionManager — sans
         // ça, une reconnexion en cours pourrait recréer une session juste
         // après que DisconnectAsync l'ait proprement fermée.
         private CancellationToken _cancellationToken;
-
-        // SemaphoreSlim : évite plusieurs reconnexions simultanées
-        // 1 = une seule tentative à la fois autorisée
+        // SemaphoreSlim : garantit qu'UNE SEULE tentative de connexion
+        // (initiale OU reconnexion) tourne à la fois.
         private readonly SemaphoreSlim _reconnectLock = new SemaphoreSlim(1, 1);
-
         // Délai initial entre tentatives (doublé à chaque échec)
         private const int InitialRetryDelaySeconds = 5;
         private const int MaxRetryDelaySeconds = 60;
-
         // Interface 
-        public bool IsConnected
-        {
-            get
-            {
-                if (_session != null)
-                    return _session.Connected;
-                else
-                    return false;
-            }
-        }
-
-        // public bool IsConnected => _session?.Connected ?? false;
-
-        /*
-         ***  l'expression  avec  => _session ... au-dessus est l'equivalent de ceci ou 
-
-     public bool IsConnected
-    {
-
-    get { return _session?.Connected ?? false; }
-
-    }
-      ***  _session?.Connected – Safely checks if _session is not null; if it exists, it reads the Connected property.??
-      ***  ?. safely accesses the Connected property only if _session is not null 
-      ***  if _session is null, _session?.connected evaluates to null instead of throwing a NullReferenceException
-      ***  ?? false :- This operator provides a fallback value if the left-hand side is null.
-      ***  In the expression _session?.Connected ?? false, if _session is null, _session?.Connected returns null, 
-      ***  so the ?? false ensures IsConnected will return false
-      ***  If _session is not null, the value of _session.Connected is returned 
-      ***   ?? false – If _session is null (so .Connected cannot be read), it defaults to false
-      ***  This line defines a read-only boolean property that safely checks whether a session is connected
-      ***   It guarantees false if _session is null, avoiding runtime errors
-
-
-      }*/
-
+        // (équivalent de : get { return _session?.Connected ?? false; })
+        public bool IsConnected => _session?.Connected ?? false;
 
 
         // ── Statuts possibles du PLC ─────────────────────────
         public enum PlcStatus
         {
-            Online,        //  connecté, données reçues
-            Offline,       //  connexion perdue
-            Reconnecting   //  tentative de reconnexion en cours
+        Online,        //  connecté, données reçues
+        Offline,       //  connexion perdue
+        Reconnecting   //  tentative de reconnexion en cours
         }
-
-        
         // CONNEXION PRINCIPALE
-       
+        //
+        // C3 : la connexion initiale est maintenant retentée avec le même
+        // délai croissant que la reconnexion (5s -> 10s -> 20s -> 60s max).
+        // Avant, un PLC injoignable au démarrage faisait planter cette
+        // tâche une fois pour toutes (jamais retenté tant que la config
+        // ne changeait pas).
         public async Task ConnectAndMonitorAsync(
             PlcDefinition plc,
             Func<MeasurementsData, Task> onDataReceived,
@@ -116,42 +77,118 @@ namespace OPCUA_PROJECT
             _plc = plc;
             _onDataReceived = onDataReceived;
             _cancellationToken = cancellationToken;
-
             Console.WriteLine($"\n[{plc.Name}] Connexion à {plc.EndpointUrl}...");
-
-            // Config OPC-UA (une seule fois au démarrage)
-            _appConfig = await BuildConfigAsync();
-
-            // Endpoint (stocké pour réutilisation lors du reconnect)
-            var endpointDesc = CoreClientUtils.SelectEndpoint( _appConfig, plc.EndpointUrl, useSecurity: false);
-            var endpointConfig = EndpointConfiguration.Create(_appConfig);
-            _endpoint = new ConfiguredEndpoint(null, endpointDesc, endpointConfig);
-
-            // Création session + subscription
-            await CreateSessionAsync();
-            await CreateSubscriptionAsync();
-
-            // Statut initial
-            SetStatus(PlcStatus.Online);
-
-            // Garder la tâche active jusqu'à annulation (arrêt individuel
-            // de ce PLC demandé par PlcConnectionManager). Le nettoyage de
-            // session est fait par DisconnectAsync, appelé par le Manager
-            // juste avant d'attendre la fin de cette tâche.
             try
             {
-                await Task.Delay(Timeout.Infinite, cancellationToken);
+                // Même verrou que la reconnexion : un KeepAlive négatif
+                // pendant la connexion initiale ne peut pas lancer une
+                // seconde tentative en parallèle.
+                await _reconnectLock.WaitAsync(cancellationToken);
+            try
+            {
+                    if (!await ConnectWithRetryAsync(delayFirst: false))
+                     return; // annulé pendant les tentatives
+            }
+                finally
+                {
+                _reconnectLock.Release();
+                 }
+            // Garder la tâche active jusqu'à annulation (arrêt individuel
+            // de ce PLC demandé par PlcConnectionManager).
+            await Task.Delay(Timeout.Infinite, cancellationToken);
             }
             catch (OperationCanceledException)
             {
                 Log($"[{_plc?.Name}] Arrêt demandé — fin du monitoring.");
             }
+            finally
+            {
+                // Aucune session ne doit survivre à l'arrêt, même si
+                // l'annulation est arrivée en plein milieu d'une tentative.
+                await CleanupSessionAsync();
+            }
         }
 
-         
-        // CRÉATION DE LA SESSION
-        // Appelée au démarrage ET à chaque reconnexion
 
+
+        // ÉTABLISSEMENT COMPLET : config + endpoint + session + subscription
+        // Appelée pour la connexion initiale ET chaque reconnexion.
+        // Tout ou rien : si une étape échoue, l'appelant nettoie.
+        private async Task EstablishAsync()
+        {
+            // Repartir d'un état propre (ancienne session éventuelle)
+            await CleanupSessionAsync();
+            // Config OPC-UA (construite une seule fois)
+            _appConfig ??= await BuildConfigAsync();
+            // Endpoint (sélectionné une seule fois, réutilisé ensuite).
+            // Fait ici, et plus dans ConnectAndMonitorAsync, pour que la
+
+            // sélection soit AUSSI retentée si le PLC est hors ligne.
+            if (_endpoint == null)
+            {
+            var endpointDesc = CoreClientUtils.SelectEndpoint(_appConfig, _plc!.EndpointUrl, useSecurity: false);
+            var endpointConfig = EndpointConfiguration.Create(_appConfig);
+            _endpoint = new ConfiguredEndpoint(null, endpointDesc, endpointConfig);
+            }
+            await CreateSessionAsync();
+            await CreateSubscriptionAsync();
+        }
+        // BOUCLE DE (RE)CONNEXION
+        // Délai croissant (5s -> 10s -> 20s -> 40s -> max 60s).
+        // delayFirst = true  : reconnexion (on attend avant le 1er essai)
+        // delayFirst = false : connexion initiale (1er essai immédiat)
+        // Renvoie true si connecté, false si annulé.
+        //
+        // C4 : la réussite est un résultat EXPLICITE de EstablishAsync.
+        // Avant, la boucle testait IsConnected : une session recréée mais
+        // une souscription ratée (ou une session pas encore marquée
+        // déconnectée) faisait sortir la boucle sans souscription active.
+        private async Task<bool> ConnectWithRetryAsync(bool delayFirst)
+        {
+            int delaySeconds = InitialRetryDelaySeconds;
+            int attempt = 0;
+            bool first = true;
+            while (!_cancellationToken.IsCancellationRequested)
+            {
+                if (!(first && !delayFirst))
+                {
+                    Log($"[WATCHDOG] Nouvelle tentative dans {delaySeconds}s... ", LogService.LogLevel.INFO);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), _cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Log("[WATCHDOG] Arrêt demandé pendant l'attente — abandon.");
+                        return false;
+                    }
+                    // Délai croissant — plafonné à MaxRetryDelaySeconds
+                    delaySeconds = Math.Min(delaySeconds * 2, MaxRetryDelaySeconds);
+                }
+                first = false;
+                attempt++;
+                try
+                {
+                    await EstablishAsync();
+                SetStatus(PlcStatus.Online);
+                Log($"[WATCHDOG]  Connexion établie (tentative {attempt}).", LogService.LogLevel.INFO);
+                return true;
+                }
+                catch (Exception ex)
+                {
+                    Log($"[WATCHDOG]  Tentative {attempt} échouée : {ex.Message}", LogService.LogLevel.ERROR);
+                    // Jamais de session sans souscription : on referme tout
+                    // avant la tentative suivante.
+                    await CleanupSessionAsync();
+                }
+            }
+            return false;
+        }
+
+
+
+        // CRÉATION DE LA SESSION
+        // Appelée à chaque (re)connexion
         private async Task CreateSessionAsync()
         {
             _session = await Session.Create(
@@ -165,13 +202,12 @@ namespace OPCUA_PROJECT
 
             //  Watchdog : brancher KeepAlive sur la nouvelle session ──
             _session.KeepAlive += OnKeepAlive;
-
             Log($"[SESSION]  Connecté — ID: {_session.SessionId}");
         }
 
-        // CRÉATION DE LA SUBSCRIPTION + MONITORED ITEMS
-        // Appelée au démarrage ET à chaque reconnexion
 
+        // CRÉATION DE LA SUBSCRIPTION + MONITORED ITEMS
+        // Appelée à chaque (re)connexion
         private async Task CreateSubscriptionAsync()
         {
             _subscription = new Subscription(_session!.DefaultSubscription)
@@ -180,7 +216,6 @@ namespace OPCUA_PROJECT
                 PublishingEnabled = true,
                 Priority = 0
             };
-
             _session!.AddSubscription(_subscription);
             _subscription.Create();
 
@@ -200,18 +235,20 @@ namespace OPCUA_PROJECT
                         DisplayName = $"{_plc.Name}.{node.Name}.{variable.Name}"
                     };
 
+
                     // Capture du contexte pour le handler
+                    var plcId = _plc.Id;          // C5 : identifiant stable du PLC
                     var plcName = _plc.Name;
                     var nodeName = node.Name;
                     var variableName = variable.Name;
                     var nodeId = variable.NodeId;
-
                     item.Notification += (mi, e) =>
                     {
                         foreach (var value in mi.DequeueValues())
                         {
                             var data = new MeasurementsData
                             {
+                                PlcId = plcId,
                                 PlcName = plcName,
                                 NodeName = nodeName,
                                 VariableName = variableName,
@@ -220,25 +257,22 @@ namespace OPCUA_PROJECT
                                 Status = value.StatusCode.ToString(),
                                 SourceTimestamp = value.SourceTimestamp
                             };
-
                             Console.WriteLine(data);
                             _ = _onDataReceived!(data);
                         }
                     };
-
                     _subscription.AddItem(item);
                     Log($"[MONITORING] Actif : {node.Name}.{variable.Name}");
                 }
             }
-
             _subscription.ApplyChanges();
+            await Task.CompletedTask;
         }
 
 
         // WATCHDOG — KeepAlive Handler
         // Déclenché automatiquement par la librairie OPC-UA
         // à intervalle régulier pour vérifier la connexion
-        // code ajouter aussi qui differencie INFO et ERRORS logServcie INFO , ERRORS 
         private void OnKeepAlive(ISession session, KeepAliveEventArgs e)
         {
             if (ServiceResult.IsBad(e.Status))
@@ -254,7 +288,6 @@ namespace OPCUA_PROJECT
                 // Connexion perdue - déclencher reconnexion
                 Log($"[WATCHDOG] KeepAlive échoué — Status: {e.Status}", LogService.LogLevel.ERROR);
                 SetStatus(PlcStatus.Offline);
-
                 // Fire-and-forget : ne bloque pas le thread KeepAlive
                 _ = TriggerReconnectAsync();
             }
@@ -262,67 +295,26 @@ namespace OPCUA_PROJECT
         }
 
 
-        // RECONNEXION AUTOMATIQUE
-        // Tentatives avec délai croissant (5s → 10s → 20s → max 60s)
-        // code aussi qui differencie INFO et ERRORS logServcie INFO , ERRORS 
+        // RECONNEXION AUTOMATIQUE (après perte de connexion)
         private async Task TriggerReconnectAsync()
         {
-            // Si une reconnexion est déjà en cours → on sort
+            // Si une connexion/reconnexion est déjà en cours → on sort
             // WaitAsync(0) = essai non bloquant
             if (!await _reconnectLock.WaitAsync(0))
             {
                 Log("[WATCHDOG] Reconnexion déjà en cours — ignoré.");
                 return;
             }
-
             try
             {
-                SetStatus(PlcStatus.Reconnecting);
-                int delaySeconds = InitialRetryDelaySeconds;
-                int attempt = 1;
-
-                while (!IsConnected)
-                {
-                    if (_cancellationToken.IsCancellationRequested)
-                    {
-                        Log("[WATCHDOG] Arrêt demandé pendant la reconnexion — abandon.");
-                        return;
-                    }
-
-                    Log($"[WATCHDOG] Tentative {attempt} dans {delaySeconds}s... ", LogService.LogLevel.INFO);
-
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), _cancellationToken);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        Log("[WATCHDOG] Arrêt demandé pendant l'attente — abandon.");
-                        return;
-                    }
-
-                    try
-                    {
-                        // Nettoyer l'ancienne session avant de recréer
-                        await CleanupSessionAsync();
-
-                        // Recréer session + subscription
-                        await CreateSessionAsync();
-                        await CreateSubscriptionAsync();
-
-                        SetStatus(PlcStatus.Online);
-                        Log($"[WATCHDOG]  Reconnexion réussie après {attempt} tentative(s)." , LogService.LogLevel.INFO);
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Log($"[WATCHDOG]  Tentative {attempt} échouée : {ex.Message}", LogService.LogLevel.ERROR);
-
-                        // Délai croissant — plafonné à MaxRetryDelaySeconds
-                        delaySeconds = Math.Min(delaySeconds * 2, MaxRetryDelaySeconds);
-                        attempt++;
-                    }
-                }
+                if (_cancellationToken.IsCancellationRequested)
+                return;
+            SetStatus(PlcStatus.Reconnecting);
+            await ConnectWithRetryAsync(delayFirst: true);
+            }
+            catch (Exception ex)
+            {
+                Log($"[WATCHDOG] Erreur inattendue pendant la reconnexion : {ex.Message}", LogService.LogLevel.ERROR);
             }
             finally
             {
@@ -330,37 +322,50 @@ namespace OPCUA_PROJECT
                 _reconnectLock.Release();
             }
         }
-
-
-        // NETTOYAGE — Ferme proprement session + subscription
-        // Appelé avant chaque tentative de reconnexion
+        // NETTOYAGE — Ferme proprement subscription + session
+        // Appelé avant chaque tentative et à l'arrêt.
+        // Chaque étape a son propre try/catch : avant, l'échec de la
+        // suppression de la souscription empêchait de fermer la session,
+        // qui restait ouverte (et son KeepAlive branché).
         private async Task CleanupSessionAsync()
         {
-            try
+            var subscription = _subscription;
+            var session = _session;
+            _subscription = null;
+            _session = null;
+            if (subscription != null)
             {
-                if (_subscription != null)
-                {
-                    await _subscription.DeleteAsync(true, CancellationToken.None);
-                    _subscription = null;
+            try { await subscription.DeleteAsync(true, CancellationToken.None); }
+            catch { /* souscription peut-être déjà morte */ }
+            }
+            if (session != null)
+            {
+                // Débrancher le KeepAlive avant de fermer
+                try { 
+                    session.KeepAlive -= OnKeepAlive; 
+                
+                } 
+
+                catch { 
+
                 }
 
-                if (_session != null)
-                {
-                    // Débrancher le KeepAlive avant de fermer
-                    _session.KeepAlive -= OnKeepAlive;
-                    await _session.CloseAsync();
-                    _session.Dispose();
-                    _session = null;
+                try {
+                    await session.CloseAsync(); 
+                } 
+                catch { 
+                    /* session peut-être déjà morte */ 
                 }
-            }
-            catch
-            {
-                // Ignorer les erreurs de nettoyage —
-                // la session est peut-être déjà morte
+                try { 
+                    session.Dispose(); 
+                } 
+                catch 
+                { 
+
+                }
             }
         }
         // DÉCONNEXION MANUELLE
-
         public async Task DisconnectAsync()
         {
             Log($"[{_plc?.Name}] Déconnexion...");
@@ -368,14 +373,10 @@ namespace OPCUA_PROJECT
             SetStatus(PlcStatus.Offline);
             Console.WriteLine(" Déconnecté.");
         }
-
-
         // STATUT + LOGGING
-
         private void SetStatus(PlcStatus status)
         {
             _currentStatus = status;
-
             var emoji = status switch
             {
                 PlcStatus.Online => "OK",
@@ -383,31 +384,17 @@ namespace OPCUA_PROJECT
                 PlcStatus.Reconnecting => "PAUSE",
                 _ => "STAND-BY"
             };
-
             Log($"[STATUS] {emoji} {_plc?.Name} — {status.ToString().ToUpper()}");
         }
         private void Log(string message, LogService.LogLevel level = LogService.LogLevel.INFO)
         {
             _ = _logger.LogAsync(level, message, _plc?.Name ?? "SYSTEM");
         }
-
-        /*
-        //QUAND y'AVAIS ConfigService
-        private static void Log(string message)
-        {
-            // Format : [2026-08-10 14:32:01] message
-            // Prépare le terrain pour le Fehlerfile (Phase 1b)
-            Console.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}");
-        }
-        */
-
         // CONFIGURATION OPC-UA
-
         private static async Task<ApplicationConfiguration> BuildConfigAsync()
         {
             const string certStore =
                 @"%CommonApplicationData%\OPC Foundation\CertificateStores";
-
             var config = new ApplicationConfiguration
             {
                 ApplicationName = "OPC UA - TENNECO",
@@ -415,7 +402,6 @@ namespace OPCUA_PROJECT
                                     @"urn:{0}:OPC UA - JORDI-TENNECO",
                                     System.Net.Dns.GetHostName()),
                 ApplicationType = ApplicationType.Client,
-
                 ClientConfiguration = new ClientConfiguration
                 {
                     DefaultSessionTimeout = 60000
@@ -455,20 +441,14 @@ namespace OPCUA_PROJECT
                     AddAppCertToTrustedStore = true
                 }
             };
-
             await config.ValidateAsync(ApplicationType.Client);
-
             config.CertificateValidator.CertificateValidation += (s, e) =>
             {
                 e.Accept = true;
             };
-
             return config;
         }
-
-
         // IDISPOSABLE
-
         public void Dispose()
         {
             if (_disposed) return;
@@ -479,6 +459,7 @@ namespace OPCUA_PROJECT
         }
     }
 }
+
 
 
 
