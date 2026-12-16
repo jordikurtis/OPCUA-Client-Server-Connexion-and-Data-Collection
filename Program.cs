@@ -19,46 +19,32 @@ namespace OPCUA_PROJECT
             var logger = new LogService("logs");
             await logger.InfoAsync("OPCUA Client démarré !!! ");
 
-            // 1. Charger la config une première fois — validation "fail-fast"
-            //    avant de démarrer quoi que ce soit. PlcConnectionManager
-            //    rechargera lui-même en continu une fois lancé.
-            var configService = new PostgresConfigService(ConnectionString);
-            var initialPlcs = await configService.LoadPlcsAsync();
+            using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using OPCUA_PROJECT;
 
-            if (!initialPlcs.Any())
-            {
-                await logger.ErrorAsync("Aucun PLC actif trouvé dans plc_configs.");
-                Console.WriteLine(" Aucun PLC actif trouvé dans la DB. Vérifie la table plc_configs.");
-                return;
-            }
+namespace OPCUA_PROJECT
+{
+    class Program
+    {
+        private const string ConnectionString =
+            "Host=localhost;Port=5432;Database=OPC_UA Data;" +
+            "Username=postgres;Password=Julie alisson";
+         /*
+         * Changements de comportement voulus :
+         - plus de "return" si aucun PLC actif au démarrage : le collecteur attend
+          et démarre les PLCs ajoutés plus tard (rechargement toutes les 30 s) ;
+         - DB indisponible au démarrage : attente (10 s) au lieu de quitter.
+         */
+        static async Task Main()
+        {
+            Console.WriteLine("=== OPC UA Client — Tenneco Kolben Ring ===\n");
 
-            // 2. Cache NodeId -> variable_id/plc_id/IsFaultIndicator
-            var variablesService = new MonitoredVariablesService(ConnectionString);
-            await variablesService.BuildCacheAsync(initialPlcs, logger);
+            var logger = new LogService("Les Erreurs - logs");
+            await logger.InfoAsync("OPCUA Client démarré !!! ");
 
-            // 3. Fehlermeldung — détection des transitions de défaut (Phase 2)
-            var faultEventService = new FaultEventService(ConnectionString, logger);
-
-            // 4. Tester la connexion DB (fail-fast)
-            var db = new PostgresService(ConnectionString, variablesService, faultEventService, logger);
-            if (!await db.TestConnectionAsync())
-            {
-                await logger.ErrorAsync("Impossible de démarrer la DB - Inaccessible ");
-                Console.WriteLine("Impossible de démarrer sans base de données.");
-                return;
-            }
-
-            Console.WriteLine($"\n{initialPlcs.Count} PLC(s) actif(s) — démarrage du monitoring...\n");
-
-            // 5. Démarrer le gestionnaire de connexions — rechargement config
-            //    léger : recharge la config toutes les 30s et démarre/arrête
-            //    les connexions individuellement en conséquence.
-            var manager = new PlcConnectionManager(
-                configService,
-                variablesService,
-                data => db.SaveAsync(data),
-                logger,
-                reloadInterval: TimeSpan.FromSeconds(30));
 
             using var shutdownCts = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) =>
@@ -67,6 +53,35 @@ namespace OPCUA_PROJECT
                 Console.WriteLine("\nArrêt demandé (Ctrl+C) — fermeture propre des connexions...");
                 shutdownCts.Cancel();
             };
+
+            var configService = new PostgresConfigService(ConnectionString);
+            var variablesService = new MonitoredVariablesService(ConnectionString);
+            var faultEventService = new FaultEventService(ConnectionString, logger);
+            var db = new PostgresService(ConnectionString, variablesService, faultEventService, logger);
+
+            // Attendre la DB au lieu de quitter : au redémarrage du serveur,
+            // le collecteur peut démarrer avant PostgreSQL.
+            while (!await db.TestConnectionAsync())
+            {
+                await logger.ErrorAsync("DB inaccessible — nouvelle tentative dans 10 s.");
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(10), shutdownCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+
+            // Le manager charge la config et construit le cache lui-même
+            // dès son premier cycle (avant de démarrer les connexions).
+            var manager = new PlcConnectionManager(
+                configService,
+                variablesService,
+                db.TrySaveAsync,          // <- était : data => db.SaveAsync(data)
+                logger,
+                reloadInterval: TimeSpan.FromSeconds(30));
 
             Console.WriteLine("En cours d'exécution — Ctrl+C pour arrêter proprement.\n");
             await manager.RunAsync(shutdownCts.Token);
